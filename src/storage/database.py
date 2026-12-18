@@ -1,12 +1,64 @@
-
 import json
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
 
+from sqlalchemy import (
+    create_engine,
+    event,
+    select,
+    func,
+    update,
+    insert,
+    text,
+)
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import sessionmaker
+
+from src.storage.models import (
+    MarketObservation,
+    AgentCycle,
+    AgentEvent,
+)
+
+
+# --------------------------------------------------
+# DATABASE CONFIGURATION
+# --------------------------------------------------
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = PROJECT_ROOT / "data" / "tradeagent.db"
 
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+engine = create_engine(
+    URL.create(
+        "sqlite",
+        database=str(DB_PATH),
+    ),
+    connect_args={"check_same_thread": False},
+)
+
+SessionLocal = sessionmaker(
+    bind=engine,
+    autoflush=False,
+    expire_on_commit=False,
+)
+
+
+@event.listens_for(engine, "connect")
+def enable_foreign_keys(dbapi_connection, connection_record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys = ON")
+    cursor.close()
+
+
+# --------------------------------------------------
+# LEGACY SQLITE CONNECTION
+# --------------------------------------------------
+
+# Temporarily retained for other modules that still
+# use raw SQLite connections.
 
 def get_connection():
     connection = sqlite3.connect(DB_PATH)
@@ -14,189 +66,183 @@ def get_connection():
     return connection
 
 
+# --------------------------------------------------
+# DATABASE INITIALIZATION
+# --------------------------------------------------
+
 def initialize_database():
+    """
+    Verify that the existing database is accessible.
+
+    Schema changes are managed through Alembic.
+    This function intentionally does not create tables.
+    """
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with get_connection() as connection:
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
 
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS market_observations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                symbol TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                collected_at TEXT NOT NULL,
-                bid REAL NOT NULL CHECK (bid > 0),
-                ask REAL NOT NULL CHECK (ask >= bid),
-                midpoint REAL NOT NULL CHECK (midpoint > 0),
-                spread REAL NOT NULL CHECK (spread >= 0)
-            )
-        """)
 
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS agent_cycles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                started_at TEXT NOT NULL,
-                completed_at TEXT,
-                status TEXT NOT NULL DEFAULT 'running'
-                CHECK (status IN ('running', 'completed', 'failed'))
-            )
-        """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS agent_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                cycle_id INTEGER NOT NULL,
-                sequence INTEGER NOT NULL,
-                event_type TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                FOREIGN KEY (cycle_id) REFERENCES agent_cycles(id),
-                UNIQUE (cycle_id, sequence)
-            )
-        """)
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_market_symbol_time
-            ON market_observations (symbol, observed_at)
-        """)
-
+# --------------------------------------------------
+# AGENT CYCLES
+# --------------------------------------------------
 
 def start_cycle():
-    with get_connection() as connection:
-        cursor = connection.execute("""
-            INSERT INTO agent_cycles (started_at)
-            VALUES (?)
-        """, (datetime.now(timezone.utc).isoformat(),))
+    with SessionLocal.begin() as session:
+        cycle = AgentCycle(
+            started_at=datetime.now(timezone.utc).isoformat(),
+            status="running",
+        )
 
-        return cursor.lastrowid
+        session.add(cycle)
+        session.flush()
 
+        cycle_id = cycle.id
 
-def record_event(cycle_id, event_type, payload):
-    if not isinstance(payload, dict):
-        raise TypeError("payload must be a dictionary")
-
-    with get_connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-
-        cursor = connection.execute("""
-            SELECT COALESCE(MAX(sequence), 0) + 1
-            FROM agent_events
-            WHERE cycle_id = ?
-        """, (cycle_id,))
-
-        next_sequence = cursor.fetchone()[0]
-
-        connection.execute("""
-            INSERT INTO agent_events (
-                cycle_id, sequence, event_type, timestamp, payload
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            cycle_id,
-            next_sequence,
-            event_type,
-            datetime.now(timezone.utc).isoformat(),
-            json.dumps(payload)
-        ))
+    return cycle_id
 
 
 def finish_cycle(cycle_id, status):
     if status not in ("completed", "failed"):
-        raise ValueError("status must be 'completed' or 'failed'")
+        raise ValueError(
+            "status must be 'completed' or 'failed'"
+        )
 
-    with get_connection() as connection:
-        cursor = connection.execute("""
-            UPDATE agent_cycles
-            SET completed_at = ?, status = ?
-            WHERE id = ? AND status = 'running'
-        """, (
-            datetime.now(timezone.utc).isoformat(),
-            status,
-            cycle_id
-        ))
+    with SessionLocal.begin() as session:
+        result = session.execute(
+            update(AgentCycle)
+            .where(
+                AgentCycle.id == cycle_id,
+                AgentCycle.status == "running",
+            )
+            .values(
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                status=status,
+            )
+        )
 
-        if cursor.rowcount == 0:
+        if result.rowcount == 0:
             raise ValueError(
                 f"Cycle {cycle_id} does not exist or is not running"
             )
 
 
+# --------------------------------------------------
+# AGENT EVENT LOGGING
+# --------------------------------------------------
+
+def record_event(cycle_id, event_type, payload):
+    if not isinstance(payload, dict):
+        raise TypeError("payload must be a dictionary")
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    # BEGIN IMMEDIATE serializes SQLite writers.
+    # This protects sequence allocation from concurrent writes.
+    with engine.connect() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+        try:
+            current_sequence = connection.execute(
+                select(func.coalesce(func.max(AgentEvent.sequence), 0))
+                .where(AgentEvent.cycle_id == cycle_id)
+            ).scalar_one()
+
+            next_sequence = current_sequence + 1
+
+            connection.execute(
+                insert(AgentEvent).values(
+                    cycle_id=cycle_id,
+                    sequence=next_sequence,
+                    event_type=event_type,
+                    timestamp=timestamp,
+                    payload=json.dumps(payload),
+                )
+            )
+
+            connection.commit()
+
+        except Exception:
+            connection.rollback()
+            raise
+
+
+# --------------------------------------------------
+# MARKET OBSERVATIONS
+# --------------------------------------------------
+
 def save_observation(quote):
     bid = float(quote["bid"])
     ask = float(quote["ask"])
 
-    collected_at = datetime.now(timezone.utc).isoformat()
+    observation = MarketObservation(
+        symbol=quote["symbol"],
+        observed_at=quote["timestamp"],
+        collected_at=datetime.now(timezone.utc).isoformat(),
+        bid=bid,
+        ask=ask,
+        midpoint=(bid + ask) / 2,
+        spread=ask - bid,
+    )
 
-    with get_connection() as connection:
-        connection.execute("""
-            INSERT INTO market_observations (
-                symbol, observed_at, collected_at,
-                bid, ask, midpoint, spread
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            quote["symbol"],
-            quote["timestamp"],
-            collected_at,
-            bid,
-            ask,
-            (bid + ask) / 2,
-            ask - bid
-        ))
+    with SessionLocal.begin() as session:
+        session.add(observation)
 
 
 def get_latest_observation(symbol):
-    with get_connection() as connection:
-        cursor = connection.execute("""
-            SELECT symbol, observed_at, collected_at,
-                   bid, ask, midpoint, spread
-            FROM market_observations
-            WHERE symbol = ?
-            ORDER BY observed_at DESC, id DESC
-            LIMIT 1
-        """, (symbol,))
+    with SessionLocal() as session:
+        observation = session.execute(
+            select(MarketObservation)
+            .where(MarketObservation.symbol == symbol)
+            .order_by(
+                MarketObservation.observed_at.desc(),
+                MarketObservation.id.desc(),
+            )
+            .limit(1)
+        ).scalar_one_or_none()
 
-        row = cursor.fetchone()
+        if observation is None:
+            return None
 
-        if row:
-            return {
-                "symbol": row[0],
-                "observed_at": row[1],
-                "collected_at": row[2],
-                "bid": row[3],
-                "ask": row[4],
-                "midpoint": row[5],
-                "spread": row[6]
-            }
-
-        return None
+        return {
+            "symbol": observation.symbol,
+            "observed_at": observation.observed_at,
+            "collected_at": observation.collected_at,
+            "bid": observation.bid,
+            "ask": observation.ask,
+            "midpoint": observation.midpoint,
+            "spread": observation.spread,
+        }
 
 
 def get_recent_observations(symbol, limit=10):
-    if not isinstance(limit, int) or limit <= 0:
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit <= 0
+    ):
         raise ValueError("limit must be a positive integer")
 
-    with get_connection() as connection:
-        cursor = connection.execute("""
-            SELECT symbol, observed_at, collected_at,
-                   bid, ask, midpoint, spread
-            FROM market_observations
-            WHERE symbol = ?
-            ORDER BY observed_at DESC, id DESC
-            LIMIT ?
-        """, (symbol, limit))
-
-        rows = cursor.fetchall()
+    with SessionLocal() as session:
+        observations = session.execute(
+            select(MarketObservation)
+            .where(MarketObservation.symbol == symbol)
+            .order_by(
+                MarketObservation.observed_at.desc(),
+                MarketObservation.id.desc(),
+            )
+            .limit(limit)
+        ).scalars().all()
 
         return [
             {
-                "symbol": row[0],
-                "observed_at": row[1],
-                "collected_at": row[2],
-                "bid": row[3],
-                "ask": row[4],
-                "midpoint": row[5],
-                "spread": row[6]
+                "symbol": observation.symbol,
+                "observed_at": observation.observed_at,
+                "collected_at": observation.collected_at,
+                "bid": observation.bid,
+                "ask": observation.ask,
+                "midpoint": observation.midpoint,
+                "spread": observation.spread,
             }
-            for row in rows
+            for observation in observations
         ]
