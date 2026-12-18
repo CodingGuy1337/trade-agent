@@ -1,7 +1,7 @@
 
 import logging
 import time
-
+from src.storage.database import initialize_database, save_observation
 from src.market.alpaca_client import get_btc_quote
 
 POLL_INTERVAL = 60
@@ -13,6 +13,7 @@ logging.basicConfig(
 
 
 def run_collector():
+    initialize_database()
     logging.info("Market data collector started.")
 
     while True:
