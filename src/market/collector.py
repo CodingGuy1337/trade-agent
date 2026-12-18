@@ -21,6 +21,8 @@ def run_collector():
 
         try:
             quote = get_btc_quote()
+            
+            save_observation(quote)
 
             logging.info(
                 "%s | Bid: %.2f | Ask: %.2f | Midpoint: %.2f",
