@@ -1,6 +1,8 @@
 
+import logging
 import os
 import json
+import time
 
 from dotenv import load_dotenv
 from strands import Agent
@@ -10,6 +12,7 @@ from src.storage.database import (
     initialize_database,
     start_cycle,
     finish_cycle,
+    record_event,
 )
 
 from src.agent.event_logger import EventLogger
@@ -32,6 +35,28 @@ from src.learning.experience import (
 
 from src.learning.adaptation import (
     recommend_adjustment,
+)
+from src.storage.hypotheses import evaluate_pending_market_hypotheses
+
+from src.market.alpaca_client import create_client
+from src.market.ingestion import (
+    get_ingestion_interval_seconds,
+    ingest_market_data,
+)
+from src.decision.paper_execution import (
+    PaperExecutionService,
+    execution_enabled,
+)
+from src.decision.risk import validate_decision_risk
+from src.decision.tools import (
+    propose_trade_decision,
+    reset_decision_cycle_context,
+    set_decision_cycle_context,
+)
+from src.storage.decisions import (
+    get_decision,
+    get_decisions_for_cycle,
+    transition_decision,
 )
 
 
@@ -91,18 +116,132 @@ def retrieve_learning_context(symbol="BTC/USD"):
         }
 
 
-def run_agent():
+def _process_decision_proposals(
+    cycle_id: int,
+    *,
+    paper_service: PaperExecutionService | None,
+    pre_reasoning_snapshot: dict | None,
+) -> None:
+    proposals = get_decisions_for_cycle(cycle_id, statuses=("proposed",))
+    if not proposals:
+        return
 
-    initialize_database()
+    should_execute = execution_enabled()
+    pre_execution_snapshot = None
+    if (
+        should_execute
+        and paper_service is not None
+        and any(item["decision_type"] in {"BUY", "SELL"} for item in proposals)
+    ):
+        pre_execution_snapshot = paper_service.capture_portfolio(
+            cycle_id,
+            capture_phase="pre_execution",
+        )
 
+    for proposal in proposals:
+        if proposal["decision_type"] == "REJECT":
+            saved = transition_decision(
+                proposal["id"],
+                "rejected",
+                rejection_reason=proposal["rationale"],
+                execution_status="not_required",
+            )
+            record_event(cycle_id, "decision_rejected_by_agent", saved)
+            continue
+
+        portfolio_snapshot = (
+            pre_execution_snapshot
+            if should_execute and pre_execution_snapshot is not None
+            else pre_reasoning_snapshot
+        )
+        decision = {**proposal, "symbol": proposal["symbol"]}
+        risk = validate_decision_risk(decision, portfolio_snapshot)
+        if proposal["decision_type"] == "HOLD":
+            saved = transition_decision(
+                proposal["id"],
+                "approved",
+                risk_validation=risk.model_dump(mode="json"),
+                execution_status="not_required",
+                risk_snapshot_id=portfolio_snapshot.get("id")
+                if portfolio_snapshot
+                else None,
+            )
+            record_event(cycle_id, "decision_hold_recorded", saved)
+            continue
+
+        if not risk.approved:
+            saved = transition_decision(
+                proposal["id"],
+                "rejected",
+                risk_validation=risk.model_dump(mode="json"),
+                rejection_reason="; ".join(risk.reasons),
+                execution_status="risk_rejected",
+                risk_snapshot_id=portfolio_snapshot.get("id")
+                if portfolio_snapshot
+                else None,
+            )
+            record_event(cycle_id, "decision_risk_rejected", saved)
+            continue
+
+        saved = transition_decision(
+            proposal["id"],
+            "approved",
+            risk_validation=risk.model_dump(mode="json"),
+            execution_status=(
+                "approved_for_paper_submission"
+                if should_execute
+                else "approved_not_submitted"
+            ),
+            risk_snapshot_id=portfolio_snapshot.get("id")
+            if portfolio_snapshot
+            else None,
+        )
+        record_event(cycle_id, "decision_risk_approved", saved)
+
+        if should_execute:
+            if paper_service is None:
+                raise RuntimeError(
+                    "Paper execution is enabled but no paper service is configured"
+                )
+            persisted_decision = get_decision(proposal["id"])
+            if persisted_decision is None:
+                raise RuntimeError("Persisted decision disappeared before execution")
+            try:
+                order = paper_service.submit_approved_decision(persisted_decision)
+            except Exception as error:
+                record_event(
+                    cycle_id,
+                    "paper_order_submission_error",
+                    {
+                        "decision_id": proposal["id"],
+                        "error_type": type(error).__name__,
+                        "message": str(error),
+                    },
+                )
+                logging.exception(
+                    "Paper order submission/reconciliation failed for decision %s.",
+                    proposal["id"],
+                )
+            else:
+                record_event(cycle_id, "paper_order_reconciled", order)
+
+
+def run_agent_cycle(
+    paper_service: PaperExecutionService | None = None,
+):
     cycle_id = start_cycle()
 
     try:
-        model = create_model()
+        pre_reasoning_snapshot = None
+        if paper_service is not None:
+            paper_service.reconcile_open_orders()
+            pre_reasoning_snapshot = paper_service.capture_portfolio(
+                cycle_id,
+                capture_phase="pre_reasoning",
+            )
 
-        logger = EventLogger(cycle_id)
-
-        # Retrieve historical experience before reasoning.
+        # Evaluate due forecasts before loading this cycle's experience.
+        evaluate_pending_market_hypotheses("BTC/USD", limit=None)
         learning_context = retrieve_learning_context("BTC/USD")
 
         learning_context_json = json.dumps(
@@ -113,6 +252,9 @@ def run_agent():
 
         print("\n=== PERSISTENT LEARNING CONTEXT ===")
         print(learning_context_json)
+
+        model = create_model()
+        logger = EventLogger(cycle_id)
 
         agent = Agent(
             model=model,
@@ -126,6 +268,7 @@ def run_agent():
                 get_market_hypothesis_by_id,
                 evaluate_due_market_hypotheses,
                 get_market_hypothesis_history,
+                propose_trade_decision,
             ],
 
             hooks=[logger],
@@ -202,7 +345,7 @@ When making a prediction:
 1. Retrieve the current structured market state first.
 2. Review pending hypotheses.
 3. Review historical hypothesis outcomes.
-4. Evaluate hypotheses that are due.
+4. Use due-forecast outcomes already included in persistent experience.
 5. Unless an equivalent pending prediction exists,
    create at least one measurable hypothesis.
 6. Mixed evidence should lower confidence or lead to
@@ -236,10 +379,30 @@ without sufficient evaluated evidence.
 
 You are currently operating in development mode.
 No real trading is permitted.
+
+DECISION PROPOSALS
+
+You may optionally record a decision proposal for this cycle
+when the evidence and portfolio context support it. This is
+separate from experimental forecasting.
+
+- Use propose_trade_decision to persist a BUY, SELL, HOLD,
+  or REJECT proposal grounded in retrieved market state.
+- BUY and SELL must cite a relevant saved hypothesis, specify
+  a bounded quantity, and explain the rationale.
+- HOLD and REJECT must not include order fields.
+- A proposal is not an order and does not authorize trading.
+- Deterministic risk checks run after your response.
+- Never claim that an order was submitted or filled.
 """,
         )
 
-        response = agent(f"""
+        context_token = set_decision_cycle_context(
+            cycle_id=cycle_id,
+            portfolio_snapshot=pre_reasoning_snapshot,
+        )
+        try:
+            response = agent(f"""
 Analyze the current BTC/USD market state.
 
 PERSISTENT LEARNING CONTEXT
@@ -267,10 +430,10 @@ ANALYSIS TASK
 
 7. Review pending hypotheses.
 
-8. Evaluate hypotheses that are due.
+8. Use the evaluated outcomes included in this cycle's persistent experience.
 
-9. Review historical forecasting performance and identify
-   relevant patterns in previous prediction errors.
+9. Review evaluated outcomes in the persistent experience
+   context and identify relevant patterns in prior errors.
 
 10. Consider the bounded adaptation recommendation when
     assigning confidence. Do not automatically modify
@@ -292,18 +455,82 @@ or evaluation results.
 If market state is unavailable or incomplete,
 do not manufacture a prediction.
 
-Remember that the persistent learning context was retrieved
-before this cycle's due evaluations. Newly evaluated
-outcomes will be available in subsequent cycles.
+Due forecasts were evaluated before the persistent learning
+context was retrieved, so newly available outcomes are
+included in your reasoning for this cycle.
+
+If a decision is appropriate, use propose_trade_decision
+to record a proposal only. Do not treat it as an order.
 """)
+        finally:
+            reset_decision_cycle_context(context_token)
+
+        _process_decision_proposals(
+            cycle_id,
+            paper_service=paper_service,
+            pre_reasoning_snapshot=pre_reasoning_snapshot,
+        )
 
         finish_cycle(cycle_id, "completed")
 
         return response
 
+    except KeyboardInterrupt:
+        finish_cycle(cycle_id, "failed")
+        raise
     except Exception:
         finish_cycle(cycle_id, "failed")
         raise
+
+
+def run_agent(max_cycles: int | None = None) -> None:
+    """Ingest market data before each reasoning cycle until shutdown."""
+    if max_cycles is not None and (
+        not isinstance(max_cycles, int)
+        or isinstance(max_cycles, bool)
+        or max_cycles <= 0
+    ):
+        raise ValueError("max_cycles must be a positive integer or None")
+
+    initialize_database()
+    interval_seconds = get_ingestion_interval_seconds()
+    client = create_client()
+    should_execute = execution_enabled()
+    has_paper_credentials = bool(
+        os.getenv("ALPACA_PAPER_API_KEY")
+        or os.getenv("ALPACA_PAPER_SECRET_KEY")
+    )
+    paper_service = None
+    if should_execute or has_paper_credentials:
+        paper_service = PaperExecutionService()
+
+    # Startup backfill is required to succeed before the first reasoning cycle.
+    ingest_market_data(client)
+
+    cycles_started = 0
+    try:
+        while max_cycles is None or cycles_started < max_cycles:
+            try:
+                run_agent_cycle(paper_service=paper_service)
+            except Exception:
+                logging.exception("Agent reasoning cycle failed.")
+            cycles_started += 1
+
+            if max_cycles is not None and cycles_started >= max_cycles:
+                break
+
+            while True:
+                time.sleep(interval_seconds)
+                try:
+                    ingest_market_data(client)
+                    break
+                except Exception:
+                    logging.exception(
+                        "Market ingestion failed; retrying before the next "
+                        "reasoning cycle."
+                    )
+    except KeyboardInterrupt:
+        logging.info("TradeAgent shutting down.")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from src.storage.database import (
     get_recent_observations
 )
 from src.storage.hypotheses import (
-    evaluate_market_hypothesis,
+    evaluate_pending_market_hypotheses,
     get_evaluated_market_hypotheses,
     get_market_hypothesis,
     get_pending_market_hypotheses,
@@ -188,14 +188,11 @@ def evaluate_due_market_hypotheses(
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         raise ValueError("limit must be a positive integer")
 
-    pending = get_pending_market_hypotheses(symbol)[:limit]
-    return [
-        evaluate_market_hypothesis(
-            item["id"],
-            neutral_threshold=neutral_threshold,
-        )
-        for item in pending
-    ]
+    return evaluate_pending_market_hypotheses(
+        symbol,
+        limit=limit,
+        neutral_threshold=neutral_threshold,
+    )
 
 
 @tool

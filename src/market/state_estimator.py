@@ -1,11 +1,26 @@
 
 import math
+import re
+from datetime import datetime, timedelta, timezone
 from statistics import stdev
 
 from sqlalchemy import select
 
 from src.storage.database import SessionLocal
 from src.storage.models import MarketBar
+
+
+_TIMEFRAME_PATTERN = re.compile(r"^([1-9][0-9]*)(Min|Hour|Day)$")
+
+
+def _timeframe_duration(timeframe: str) -> timedelta:
+    match = _TIMEFRAME_PATTERN.fullmatch(timeframe)
+    if match is None:
+        raise ValueError(f"Unsupported market-bar timeframe: {timeframe}")
+    seconds_per_unit = {"Min": 60, "Hour": 3600, "Day": 86400}
+    return timedelta(
+        seconds=int(match.group(1)) * seconds_per_unit[match.group(2)]
+    )
 
 
 def get_market_state(
@@ -22,8 +37,9 @@ def get_market_state(
 
     if lookback < 51:
         raise ValueError("lookback must be at least 51 candles")
+    interval = _timeframe_duration(timeframe)
 
-    # Retrieve historical candles, newest first.
+    # Fetch one extra row in case the newest stored candle is still forming.
     with SessionLocal() as session:
         bars = session.execute(
             select(MarketBar)
@@ -32,8 +48,14 @@ def get_market_state(
                 MarketBar.timeframe == timeframe,
             )
             .order_by(MarketBar.timestamp.desc())
-            .limit(lookback)
+            .limit(lookback + 1)
         ).scalars().all()
+
+    now = datetime.now(timezone.utc)
+    bars = [
+        bar for bar in bars
+        if _bar_timestamp(bar.timestamp) + interval <= now
+    ][:lookback]
 
     if len(bars) < 51:
         return {
@@ -152,6 +174,13 @@ def get_market_state(
             "relative_volume": relative_volume,
         },
     }
+
+
+def _bar_timestamp(timestamp: str) -> datetime:
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 if __name__ == "__main__":

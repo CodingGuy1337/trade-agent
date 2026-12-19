@@ -211,6 +211,29 @@ def get_pending_market_hypotheses(
         return [_as_dict(record) for record in records]
 
 
+def evaluate_pending_market_hypotheses(
+    symbol: str | None = None,
+    *,
+    limit: int | None = 100,
+    neutral_threshold: float = 0.001,
+) -> list[dict[str, Any]]:
+    """Evaluate pending forecasts whose target candles are complete."""
+    if limit is not None:
+        _positive_limit(limit)
+
+    pending = get_pending_market_hypotheses(symbol)
+    if limit is not None:
+        pending = pending[:limit]
+
+    return [
+        evaluate_market_hypothesis(
+            item["id"],
+            neutral_threshold=neutral_threshold,
+        )
+        for item in pending
+    ]
+
+
 def get_market_hypothesis(hypothesis_id: int) -> dict[str, Any] | None:
     """Return a hypothesis by ID, or None when it does not exist."""
     if not isinstance(hypothesis_id, int) or isinstance(hypothesis_id, bool):
