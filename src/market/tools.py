@@ -1,3 +1,4 @@
+import math
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +15,8 @@ from src.storage.hypotheses import (
     get_pending_market_hypotheses,
     save_market_hypothesis,
 )
+
+_EQUIVALENT_RETURN_TOLERANCE = 0.0025
 
 
 @tool
@@ -79,7 +82,10 @@ def create_market_hypothesis(
     """
     Create an evidence-based prediction, anchoring its reference data to the
     latest complete structured market state fetched by the tool. Express
-    predicted_return as a decimal return (for example, 0.02 means 2%).
+    predicted_return as a decimal return (for example, 0.02 means 2%). A
+    pending prediction is considered equivalent when symbol, timeframe,
+    horizon, direction, and expected return (within 0.25 percentage points)
+    match, regardless of wording.
     """
     from src.market.state_estimator import get_market_state as estimate_market_state
 
@@ -125,16 +131,20 @@ def create_market_hypothesis(
     for existing in get_pending_market_hypotheses(symbol):
         if (
             existing["timeframe"] == timeframe
-            and existing["reference_timestamp"] == reference_timestamp.isoformat()
-            and existing["predicted_direction"] == predicted_direction
             and existing["horizon_periods"] == horizon_periods
-            and isinstance(hypothesis, str)
-            and existing["hypothesis"].strip().casefold()
-            == hypothesis.strip().casefold()
+            and existing["predicted_direction"] == predicted_direction
+            and isinstance(predicted_return, (int, float))
+            and not isinstance(predicted_return, bool)
+            and math.isfinite(predicted_return)
+            and abs(existing["predicted_return"] - predicted_return)
+            <= _EQUIVALENT_RETURN_TOLERANCE
         ):
             return {
                 "created": False,
-                "reason": "An equivalent pending hypothesis already exists.",
+                "reason": (
+                    "An equivalent pending hypothesis already exists for this "
+                    "symbol, timeframe, horizon, direction, and expected return."
+                ),
                 "hypothesis": existing,
             }
 
